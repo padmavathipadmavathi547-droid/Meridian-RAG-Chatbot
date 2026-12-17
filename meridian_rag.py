@@ -25,6 +25,7 @@ so native widgets match the custom palette from the first paint.
 from __future__ import annotations
 
 import hashlib
+import base64
 import html
 import importlib.util
 import io
@@ -40,6 +41,8 @@ from typing import Iterator
 import numpy as np
 import requests
 import streamlit as st
+from bs4 import BeautifulSoup
+from urllib.parse import urljoin, urlparse
 
 try:
     from pypdf import PdfReader
@@ -56,6 +59,66 @@ except Exception:  # pragma: no cover
 
 HAS_ST = importlib.util.find_spec("sentence_transformers") is not None
 
+def fetch_webpage(url):
+    """Fetch a webpage and extract its readable text and links."""
+    parsed = urlparse(url)
+
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Please enter a valid HTTP or HTTPS URL.")
+
+    response = requests.get(
+        url,
+        timeout=15,
+        headers={"User-Agent": "Mozilla/5.0 MeridianRAG/1.0"}
+    )
+    response.raise_for_status()
+
+    soup = BeautifulSoup(response.text, "html.parser")
+
+    for tag in soup(["script", "style", "nav", "footer", "header"]):
+        tag.decompose()
+
+    page_text = soup.get_text(separator=" ", strip=True)
+
+    links = []
+    for tag in soup.find_all("a", href=True):
+        link = urljoin(url, tag["href"])
+        if urlparse(link).scheme in ("http", "https"):
+            links.append(link)
+
+    return page_text, list(dict.fromkeys(links))
+
+
+
+
+def fetch_webpage(url):
+    """Fetch webpage text and extract links."""
+    parsed = urlparse(url)
+
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Please enter a valid URL.")
+
+    response = requests.get(
+        url,
+        timeout=15,
+        headers={"User-Agent": "Mozilla/5.0"}
+    )
+    response.raise_for_status()
+
+    soup = BeautifulSoup(response.text, "html.parser")
+
+    for tag in soup(["script", "style", "nav", "footer", "header"]):
+        tag.decompose()
+
+    page_text = soup.get_text(separator=" ", strip=True)
+
+    links = []
+    for tag in soup.find_all("a", href=True):
+        link = urljoin(url, tag["href"])
+        if urlparse(link).scheme in ("http", "https"):
+            links.append(link)
+
+    return page_text, list(dict.fromkeys(links))
 
 def _wide_kwargs() -> dict:
     """Full-width widgets: `width="stretch"` on new Streamlit, `use_container_width` on older."""
@@ -616,6 +679,61 @@ def generate(cfg, question, hits, history) -> Iterator[str]:
     yield from fn(cfg, system, msgs)
 
 
+def answer_image(cfg, question, image_file):
+    if cfg["provider"] != "OpenAI-compatible":
+        raise ValueError(
+            "For image questions, select OpenAI-compatible "
+            "and use a vision-capable model."
+        )
+
+    if not cfg["key"]:
+        raise ValueError("Please enter your OpenAI API key.")
+
+    image_bytes = image_file.getvalue()
+    image_base64 = base64.b64encode(image_bytes).decode("utf-8")
+
+    mime_type = image_file.type or "image/png"
+
+    response = requests.post(
+        f"{cfg['base_url'].rstrip('/')}/chat/completions",
+        headers={
+            "Authorization": f"Bearer {cfg['key']}",
+            "Content-Type": "application/json"
+        },
+        json={
+            "model": cfg["model"],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": question
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": (
+                                    f"data:{mime_type};base64,"
+                                    f"{image_base64}"
+                                )
+                            }
+                        }
+                    ]
+                }
+            ],
+            "max_tokens": cfg["max_tokens"],
+            "temperature": cfg["temperature"]
+        },
+        timeout=120
+    )
+
+    response.raise_for_status()
+
+    result = response.json()
+    return result["choices"][0]["message"]["content"]
+
+
 # ----------------------------------------------------------------------------
 # Sample corpus
 # ----------------------------------------------------------------------------
@@ -843,8 +961,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-view = st.radio("View", ["Workspace", "Library", "Retrieval lab"], horizontal=True, label_visibility="collapsed")
-
+view = st.radio("View", ["Workspace", "Library", "Retrieval lab", "Web Research"], horizontal=True, label_visibility="collapsed")
 # ----------------------------------------------------------------------------
 # Views
 # ----------------------------------------------------------------------------
@@ -970,8 +1087,168 @@ elif view == "Library":
                 f'<div class="src-text">{html.escape(c.text)}</div></div>',
                 unsafe_allow_html=True,
             )
+        
+elif view == "Web Research":
+    st.markdown("### Web Research")
+    st.write("Enter a webpage URL to read its content.")
+
+    seed_url = st.text_input(
+        "Enter starting URL",
+        placeholder="https://example.com"
+    )
+
+    if st.button("Read Webpage"):
+        if not seed_url.strip():
+            st.warning("Please enter a URL.")
+        else:
+            try:
+                with st.spinner("Reading webpages..."):
+                    page_text, page_links = fetch_webpage(seed_url)
+
+                    research_pages = [
+                        {"url": seed_url, "text": page_text}
+                    ]
+
+                    visited = {seed_url}
+
+                    for link in page_links:
+                        if len(research_pages) >= 6:
+                            break
+
+                        if link in visited:
+                            continue
+
+                        visited.add(link)
+
+                        try:
+                            linked_text, _ = fetch_webpage(link)
+
+                            if linked_text.strip():
+                                research_pages.append({
+                                    "url": link,
+                                    "text": linked_text
+                                })
+                        except Exception:
+                            continue
+
+                st.session_state["research_pages"] = research_pages
+                st.success(
+                    f"Successfully read {len(research_pages)} webpages!"
+                )
+
+            except Exception as e:
+                st.error(f"Could not read webpage: {e}")
+
+    if "research_pages" in st.session_state:
+        st.subheader("Research Results")
+
+        for i, page in enumerate(
+            st.session_state["research_pages"], start=1
+        ):
+            with st.expander(f"Source {i}: {page['url']}"):
+                st.markdown(f"[Open webpage]({page['url']})")
+                st.write(page["text"][:3000])
+
+        st.divider()
+        web_question = st.text_input(
+            "Enter your question",
+            key="web_research_question"
+        )
+
+        if st.button("Get Answer", key="web_research_ask"):
+            if not web_question.strip():
+                st.warning("Please enter a question.")
+            else:
+                web_sources = [
+                    (
+                        f"Web Source {i} - {page['url']}",
+                        page["text"].encode("utf-8")
+                    )
+                    for i, page in enumerate(
+                        st.session_state["research_pages"], start=1
+                    )
+                ]
+
+                with st.spinner("Analyzing webpages..."):
+                    web_idx, _, errors = build_index(
+                        web_sources, chunk_size, overlap, backend
+                    )
+
+                    if web_idx is None:
+                        st.error("Could not create a webpage index.")
+                    else:
+                        web_hits = web_idx.search(
+                            web_question, top_k, alpha, min_rel
+                        )
+
+                        if not web_hits:
+                            st.warning(
+                                "No relevant information found in these webpages."
+                            )
+                        else:
+                            web_cfg = dict(cfg)
+
+                            if provider in (
+                                "Anthropic", "OpenAI-compatible"
+                            ) and not cfg["key"]:
+                                web_cfg["provider"] = "Extractive (offline)"
+
+                            answer = "".join(
+                                generate(web_cfg, web_question, web_hits, [])
+                            )
+
+                            st.session_state["web_research_answer"] = answer
+
+        if st.session_state.get("web_research_answer"):
+            st.subheader("Answer")
+            st.markdown(
+                st.session_state["web_research_answer"]
+            )
+            
+            
+        st.divider()
+        st.subheader("Ask Questions About an Image")
+
+        uploaded_image = st.file_uploader(
+            "Upload an image",
+            type=["png", "jpg", "jpeg", "webp"],
+            key="web_research_image"
+        )
+
+        if uploaded_image is not None:
+            st.image(
+                uploaded_image,
+                caption="Uploaded Image",
+                use_container_width=True
+            )
+
+            image_question = st.text_input(
+                "What would you like to know about this image?",
+                value="Describe this image in detail.",
+                key="web_research_image_question"
+            )
+
+            if st.button("Ask About Image", key="ask_about_image"):
+                if not image_question.strip():
+                    st.warning("Please enter a question.")
+                else:
+                    try:
+                        with st.spinner("Analyzing image..."):
+                            image_answer = answer_image(
+                                cfg,
+                                image_question,
+                                uploaded_image
+                            )
+
+                        st.subheader("Image Answer")
+                        st.markdown(image_answer)
+
+                    except Exception as e:
+                        st.error(f"Image analysis failed: {e}")
+
 
 else:
+
     st.markdown(
         '<div class="hint">Run retrieval without generation to see how keyword and semantic rankings combine.</div>',
         unsafe_allow_html=True,
@@ -981,6 +1258,7 @@ else:
         st.markdown('<div class="notice">Index documents first.</div>', unsafe_allow_html=True)
     elif q:
         t0 = time.perf_counter()
+        
         hits = idx.search(q, max(top_k, 8), alpha, min_rel)
         ms = (time.perf_counter() - t0) * 1000
         st.markdown(f'<div class="trace" style="margin-left:0">{len(hits)} results in {ms:.0f} ms</div>', unsafe_allow_html=True)
